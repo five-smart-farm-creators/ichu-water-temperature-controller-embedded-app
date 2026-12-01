@@ -13,6 +13,16 @@
 #endif
 #if !defined(ICHU_NATIVE_TEST)
 #include <driver/gpio.h>
+#include <esp_random.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <time.h>
+#include <WiFi.h>
+#if __has_include("WaterControllerSecrets.h")
+#include "WaterControllerSecrets.h"
+#else
+#include "WaterControllerSecrets.example.h"
+#endif
 #endif
 
 // Simulation configuration
@@ -34,6 +44,13 @@ constexpr uint8_t kSensorResolutionBits = 12;
 constexpr uint32_t kConversionTimeMs = 750;
 constexpr float kSensorMinimumCelsius = -55.0f;
 constexpr float kSensorMaximumCelsius = 125.0f;
+
+// Edge reporting; kDeviceId is the development id, credentials stay in WaterControllerSecrets.h.
+constexpr char kDeviceId[] = "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f";
+constexpr char kReadingsPath[] = "/api/v1/monitoring/water-readings";
+constexpr uint32_t kReportIntervalMs = 15000;
+constexpr uint16_t kHttpTimeoutMs = 5000;
+constexpr char kNtpServer[] = "pool.ntp.org";
 
 static_assert(kHeatingOnCelsius < kHeatingOffCelsius, "Heating thresholds must be ordered");
 static_assert(kRearmCelsius < kOvertemperatureCelsius, "Rearm must be below the lock threshold");
@@ -492,12 +509,189 @@ void printState(const TemperatureRegulator& regulation) {
                   static_cast<unsigned>(regulation.overtemperatureLocked()), errorName(regulation.error()));
 }
 
+// 2024-01-01T00:00:00Z: an earlier clock has never been set by SNTP.
+constexpr time_t kEarliestSyncedEpoch = 1704067200;
+
+struct WaterSample {
+    float celsius = 0.0f;
+    const char* invalidReason = nullptr;  // nullptr when celsius is a valid temperature
+    time_t recordedAt = 0;                // 0 until SNTP has set the clock
+
+    static WaterSample from(const TemperatureReading& reading) {
+        WaterSample sample;
+        const SensorError error = reading.validatedError();
+        sample.celsius = reading.celsius;
+        sample.invalidReason = error == SensorError::None ? nullptr : errorName(error);
+        const time_t now = time(nullptr);
+        sample.recordedAt = now >= kEarliestSyncedEpoch ? now : 0;
+        return sample;
+    }
+};
+
+struct WaterSnapshot {
+    WaterSample sample;
+    bool heaterOn = false;
+    char eventId[24] = {};
+};
+
+// Reports from its own task, so loop() never waits for Wi-Fi or HTTP.
+class EdgeReporter {
+public:
+    void begin();
+    // A pending snapshot keeps its event id until settled, so a retry is never a new reading.
+    bool offer(const WaterSnapshot& snapshot);
+
+private:
+    static void runTask(void* reporter);
+    static void formatBody(const WaterSnapshot& snapshot, char* body, size_t capacity);
+    void run();
+    bool takePending(WaterSnapshot& snapshot);
+    void clearPending();
+    bool post(const WaterSnapshot& snapshot);
+
+    SemaphoreHandle_t mutex_ = nullptr;
+    WaterSnapshot pending_;
+    bool hasPending_ = false;
+};
+
+void EdgeReporter::begin() {
+    mutex_ = xSemaphoreCreateMutex();
+    // Core 0 keeps the network away from the regulation loop on core 1.
+    xTaskCreatePinnedToCore(runTask, "edge-reporter", 8192, this, 1, nullptr, 0);
+}
+
+bool EdgeReporter::offer(const WaterSnapshot& snapshot) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool accepted = !hasPending_;
+    if (accepted) {
+        pending_ = snapshot;
+        hasPending_ = true;
+    }
+    xSemaphoreGive(mutex_);
+    return accepted;
+}
+
+void EdgeReporter::runTask(void* reporter) {
+    static_cast<EdgeReporter*>(reporter)->run();
+}
+
+void EdgeReporter::run() {
+    // The Wi-Fi driver reconnects by itself, so each cycle only reads the status.
+    WiFi.begin(WaterControllerSecrets::kWifiSsid, WaterControllerSecrets::kWifiPassword);
+    bool wasConnected = false;
+    bool clockStarted = false;
+    for (;;) {
+        const bool connected = WiFi.status() == WL_CONNECTED;
+        if (connected && !wasConnected) {
+            Serial.printf("[wifi] connected, IP %s\n", WiFi.localIP().toString().c_str());
+            if (!clockStarted) {
+                configTime(0, 0, Config::kNtpServer);
+                clockStarted = true;
+            }
+        }
+        wasConnected = connected;
+        WaterSnapshot snapshot;
+        if (connected && takePending(snapshot) && post(snapshot)) {
+            clearPending();
+        }
+        vTaskDelay(pdMS_TO_TICKS(Config::kReportIntervalMs));
+    }
+}
+
+bool EdgeReporter::takePending(WaterSnapshot& snapshot) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool pending = hasPending_;
+    if (pending) {
+        snapshot = pending_;
+    }
+    xSemaphoreGive(mutex_);
+    return pending;
+}
+
+void EdgeReporter::clearPending() {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    hasPending_ = false;
+    xSemaphoreGive(mutex_);
+}
+
+// Sends without holding the mutex, so a slow Edge cannot block loop().
+bool EdgeReporter::post(const WaterSnapshot& snapshot) {
+    char url[128];
+    snprintf(url, sizeof url, "%s%s", WaterControllerSecrets::kEdgeBaseUrl, Config::kReadingsPath);
+    char body[256];
+    formatBody(snapshot, body, sizeof body);
+
+    HTTPClient http;
+    http.setTimeout(Config::kHttpTimeoutMs);
+    http.begin(url);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-API-Key", WaterControllerSecrets::kDeviceApiKey);
+    const int status = http.POST(body);
+    http.end();
+
+    if (status == 200 || status == 201) {
+        Serial.printf("[edge] %d\n", status);
+        return true;
+    }
+    if (status == 409) {
+        Serial.println("[edge] 409, already stored");
+        return true;
+    }
+    if (status == 400) {
+        Serial.println("[edge] 400, reading dropped");
+        return true;
+    }
+    Serial.printf("[edge] %d, keeping the reading\n", status);
+    return false;
+}
+
+// recorded_at is omitted until SNTP has set the clock, so the Edge stamps the reading itself.
+void EdgeReporter::formatBody(const WaterSnapshot& snapshot, char* body, size_t capacity) {
+    char recordedAt[48] = "";
+    if (snapshot.sample.recordedAt != 0) {
+        tm utc{};
+        gmtime_r(&snapshot.sample.recordedAt, &utc);
+        char timestamp[24];
+        strftime(timestamp, sizeof timestamp, "%Y-%m-%dT%H:%M:%SZ", &utc);
+        snprintf(recordedAt, sizeof recordedAt, ",\"recorded_at\":\"%s\"", timestamp);
+    }
+    const char* heaterState = snapshot.heaterOn ? "On" : "Off";
+    if (snapshot.sample.invalidReason == nullptr) {
+        snprintf(body, capacity,
+                 "{\"device_id\":\"%s\",\"event_id\":\"%s\"%s,\"water_temperature\":%.2f,\"heater_state\":\"%s\"}",
+                 Config::kDeviceId, snapshot.eventId, recordedAt, snapshot.sample.celsius, heaterState);
+    } else {
+        snprintf(body, capacity,
+                 "{\"device_id\":\"%s\",\"event_id\":\"%s\"%s,\"invalid_reason\":\"%s\",\"heater_state\":\"%s\"}",
+                 Config::kDeviceId, snapshot.eventId, recordedAt, snapshot.sample.invalidReason, heaterState);
+    }
+}
+
+static WaterSample latestSample;
+static bool hasLatestSample = false;
+static uint32_t bootId = 0;
+static uint32_t reportSequence = 0;
+static uint32_t lastReportMs = 0;
+static EdgeReporter edgeReporter;
+
+// The boot counter survives restarts; a fresh flash starts from a random id, not from zero.
+uint32_t nextBootId() {
+    Preferences preferences;
+    preferences.begin("ichu-water", false);
+    const uint32_t current = preferences.getUInt("boot", esp_random()) + 1;
+    preferences.putUInt("boot", current);
+    preferences.end();
+    return current;
+}
+
 void setup() {
     // Drive the output LOW before initializing Serial or touching the sensor bus.
     controller.begin(millis());
     Serial.begin(115200);
     Serial.println("[boot] ICHU water controller - Wokwi demonstration; heater=OFF");
     printState(controller.regulation());
+    bootId = nextBootId();
+    edgeReporter.begin();
 }
 
 void loop() {
@@ -512,6 +706,8 @@ void loop() {
             Serial.print(" temp=invalid");
         }
         printState(regulation);
+        latestSample = WaterSample::from(update.reading);
+        hasLatestSample = true;
     } else if (shownState != regulation.state() || shownError != regulation.error() ||
                shownHeater != regulation.heaterOn()) {
         Serial.print("[state]");
@@ -520,6 +716,19 @@ void loop() {
     shownState = regulation.state();
     shownError = regulation.error();
     shownHeater = regulation.heaterOn();
+    const uint32_t nowMs = millis();
+    if (hasLatestSample && nowMs - lastReportMs >= Config::kReportIntervalMs) {
+        lastReportMs = nowMs;
+        WaterSnapshot snapshot;
+        snapshot.sample = latestSample;
+        snapshot.heaterOn = regulation.heaterOn();
+        const uint32_t sequence = reportSequence + 1;
+        snprintf(snapshot.eventId, sizeof snapshot.eventId, "%lu-%lu", static_cast<unsigned long>(bootId),
+                 static_cast<unsigned long>(sequence));
+        if (edgeReporter.offer(snapshot)) {
+            reportSequence = sequence;
+        }
+    }
     yield();
 }
 #endif
