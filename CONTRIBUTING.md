@@ -18,13 +18,15 @@ arduino-cli core install esp32:esp32@3.3.4
 git config core.hooksPath .githooks
 ```
 
+Create your local credentials once with `cp WaterControllerSecrets.example.h WaterControllerSecrets.h`, then replace the placeholders.
+
 `arduino-cli` expects the main `.ino` file to match its sketch folder name. Compile the sketch with:
 
 ```sh
 arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all --output-dir build path/to/sketch
 ```
 
-Replace `path/to/sketch` with the directory containing the main `.ino` file.
+Replace `path/to/sketch` with a folder named `sketch` that contains `sketch.ino` and the `WaterControllerSecrets*.h` headers.
 
 ## Project structure and code quality
 
@@ -35,7 +37,7 @@ Replace `path/to/sketch` with the directory containing the main `.ino` file.
 - Keep periodic work non-blocking. Use `millis()` or scheduled tasks instead of `delay()` for temperature sampling and control.
 - Keep the heating actuator off during startup and whenever the temperature reading is invalid or the sensor fails. Define and document the safe behavior for over-temperature conditions.
 - If cloud reporting or offline buffering is implemented, keep it separate from local temperature control so a network outage does not stop the controller from regulating the water.
-- Keep credentials and private configuration out of the repository.
+- Keep credentials out of the repository: Wi-Fi and Edge settings live in the ignored `WaterControllerSecrets.h`, copied from the committed `WaterControllerSecrets.example.h`.
 - Write short comments in English that explain why a decision is made, rather than restating what the code does.
 - Every change must compile for the target ESP32 board without warnings from project files.
 

@@ -18,6 +18,9 @@
 - Sensor-driver regression coverage using the real adapter and pinned DallasTemperature implementation with a timed OneWire test bus, executed separately from the existing 337 controller checks and Wokwi scenarios.
 - A Windows PowerShell build script and default VS Code build task that validate fresh ESP32 artifacts before copying them to the paths selected by Wokwi, with optional machine-specific tool paths kept under ignored `build/`.
 - Relay input, supply and switched-load assertions for startup, hysteresis and overtemperature scenarios; all four scenarios pass in the current local Wokwi verification.
+- Edge reporting for water readings: a separate ESP32 task posts the latest completed temperature or invalid reason, with the heater state, to `POST /api/v1/monitoring/water-readings` every 15 seconds over Wi-Fi. Regulation never waits for the network, and one pending snapshot is retried until the Edge settles it.
+- Local credentials template `WaterControllerSecrets.example.h` for Wi-Fi and Edge settings; the Git-ignored `WaterControllerSecrets.h` takes precedence when it exists.
+- Boot counter in NVS that starts at a random value on a fresh flash, so restarts never reuse Edge event identifiers.
 
 ### Fixed
 
