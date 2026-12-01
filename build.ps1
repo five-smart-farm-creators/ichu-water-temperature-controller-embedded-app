@@ -46,6 +46,8 @@ $artifactDir = Join-Path $compileRoot 'output'
 try {
     New-Item -ItemType Directory -Path $sketchDir, $artifactDir -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot 'sketch.ino') -Destination $sketchDir
+    # The sketch includes its credentials header from the same folder: the template and any local copy.
+    Get-ChildItem -LiteralPath $repoRoot -Filter 'WaterControllerSecrets*.h' -File | Copy-Item -Destination $sketchDir
 
     $compileArgs += @('compile', '--fqbn', 'esp32:esp32:esp32', '--warnings', 'all',
                       '--output-dir', $artifactDir, $sketchDir)

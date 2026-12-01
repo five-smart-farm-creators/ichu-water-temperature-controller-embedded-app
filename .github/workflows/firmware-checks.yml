@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           sketch="$RUNNER_TEMP/ichu-build/sketch"
           mkdir -p "$sketch" build
-          cp ./sketch.ino "$sketch/"
+          cp ./sketch.ino ./WaterControllerSecrets.example.h "$sketch/"
           arduino-cli --config-file "$RUNNER_TEMP/ichu-arduino.yaml" compile \
             --fqbn esp32:esp32:esp32 --warnings all --output-dir build "$sketch"
           test -s build/sketch.ino.bin
