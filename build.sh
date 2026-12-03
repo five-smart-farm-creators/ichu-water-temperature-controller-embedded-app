@@ -62,6 +62,8 @@ mkdir -p "$sketch_dir" "$artifact_dir"
 
 # Arduino requires sketch.ino in a sketch folder; native test sources stay outside it.
 cp "$repo_root/sketch.ino" "$sketch_dir/"
+# The sketch includes its credentials header from the same folder: the template and any local copy.
+cp "$repo_root"/WaterControllerSecrets*.h "$sketch_dir/"
 "$arduino_cli" "${compile_args[@]}" --output-dir "$artifact_dir" "$sketch_dir"
 
 # Only publish validated fresh artifacts to the paths selected by wokwi.toml.

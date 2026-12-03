@@ -4,19 +4,20 @@ Local ESP32 firmware for a **Wokwi demonstration** of water-temperature regulati
 
 All components, connections and numeric settings below were explicitly selected for this simulation. They are not physical specifications established by the ICHU report, livestock drinking-water recommendations or validated installation parameters. The report's conceptual circuit does not verify the physical sensor or heater model. Its resistor marked 200 ohms is not used as a sensor specification here: this simulation uses the explicitly approved **4.7 kohm pull-up**.
 
-No Wi-Fi, Internet, HTTP, MQTT, credentials, Edge or backend connection is initialized. Water level, filling, pumps and valves are outside this application. Persistent buffering and cloud integration are deferred; there are no placeholder implementations or per-reading flash writes. Restarting discards the RAM state.
+Regulation never waits for the network. A separate task reports to the Edge (see [Edge reporting](#edge-reporting)), and a failed post keeps its snapshot in RAM for the next cycle. Water level, filling, pumps and valves are outside this application. The only flash write is the boot counter, once per boot. Persistent buffering and cloud integration beyond the Edge are deferred; a restart discards the pending snapshot and the RAM state.
 
 ## Structure
 
-The application firmware lives entirely in the root `sketch.ino`:
+The firmware lives in the root `sketch.ino`, with one credentials template beside it:
 
 | File | Responsibility |
 | --- | --- |
-| `sketch.ino` | Configuration, reading validation, regulation, Modest sensor events and actuator commands, asynchronous DS18B20 driver, relay, non-blocking loop and serial observations |
+| `sketch.ino` | Configuration, reading validation, regulation, Modest sensor events and actuator commands, asynchronous DS18B20 driver, relay, non-blocking loop, Edge reporting task and serial observations |
+| `WaterControllerSecrets.example.h` | Committed template for Wi-Fi and Edge credentials; the ignored `WaterControllerSecrets.h` replaces it locally |
 | `diagram.json`, `wokwi.toml`, `libraries.txt` | Circuit, generated firmware paths and pinned dependencies |
 | `tests/` | Native controller tests and Wokwi automation scenarios |
 
-This firmware uses [Modest IoT Nano Framework 1.3.0](https://github.com/modest-iot/modest-iot-nano-framework/releases/tag/v1.3.0). `TemperatureSource` extends its `Sensor`: measurement requests emit data-read events only when a new result is available, and `WaterController` receives them as an `EventHandler`. `HeatingOutput` extends `Actuator`, which dispatches the heater commands. These events run synchronously in the existing non-blocking loop, preserving the sensor cadence, shutdown order and serial messages without starting the framework's `Device` sampler/network engine. The application has no separate root `.h` or `.cpp` files. Combining source files is an organization change; header count alone does not determine Wokwi runtime performance.
+This firmware uses [Modest IoT Nano Framework 1.3.0](https://github.com/modest-iot/modest-iot-nano-framework/releases/tag/v1.3.0). `TemperatureSource` extends its `Sensor`: measurement requests emit data-read events only when a new result is available, and `WaterController` receives them as an `EventHandler`. `HeatingOutput` extends `Actuator`, which dispatches the heater commands. These events run synchronously in the existing non-blocking loop, preserving the sensor cadence, shutdown order and serial messages without starting the framework's `Device` sampler/network engine. The application has no separate `.cpp` files, and the credentials template is its only extra root header. Combining source files is an organization change; header count alone does not determine Wokwi runtime performance.
 
 ## Simulation wiring
 
@@ -71,13 +72,42 @@ The conversion deadline uses unsigned microsecond subtraction. A millisecond tim
 
 This software lock and shutdown behavior are simulation features, not an independent physical safety mechanism. The report does not define sensor-failure handling; this version implements the behavior explicitly authorized for the demonstration.
 
+## Edge reporting
+
+Every `kReportIntervalMs` (15 seconds), `loop()` copies the latest completed reading and the heater state into one snapshot and offers it to a separate task pinned to core 0. That task keeps Wi-Fi connected, posts over HTTP and settles the snapshot; `loop()` only takes a short mutex, so regulation never waits for the network. A reading is valid when `validatedError()` is `None`. Otherwise the snapshot carries the same name that the serial output shows as `error=`.
+
+The reporter holds one pending snapshot. While it is unsettled, `loop()` skips the next report instead of replacing it, so its `event_id` never changes between retries. Readings produced during a long Edge outage are therefore not stored.
+
+| Edge answer | Serial line | Outcome |
+| --- | --- | --- |
+| 200 or 201 | `[edge] 200` or `[edge] 201` | Settled as sent |
+| 409 | `[edge] 409, already stored` | Settled |
+| 400 | `[edge] 400, reading dropped` | Settled; the content was refused |
+| Any other status, or a network error (`-1`) | `[edge] <status>, keeping the reading` | Retried in the next cycle |
+
+Without a Wi-Fi connection nothing is posted and the snapshot waits. Wi-Fi is started once and reconnects by itself. The first connection prints `[wifi] connected, IP …` and starts SNTP with `pool.ntp.org`. `event_id` is `<boot>-<sequence>`. The boot counter is stored in the `ichu-water` NVS namespace; a fresh flash starts it at a random value, so a restart does not repeat an id that the Edge has already stored.
+
+### Edge contract
+
+`POST {kEdgeBaseUrl}/api/v1/monitoring/water-readings`, with `Content-Type: application/json`, `X-API-Key` set to `kDeviceApiKey` and a 5-second timeout:
+
+```json
+{"device_id":"c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f","event_id":"2741938813-1","recorded_at":"2026-12-01T12:00:00Z","water_temperature":22.00,"heater_state":"Off"}
+```
+
+`recorded_at` is omitted until SNTP has set the clock, and the Edge then stamps the reading on arrival. A valid reading sends `water_temperature`. An invalid one sends `invalid_reason` instead, such as `"disconnected"`. `heater_state` is `"On"` or `"Off"`. On the Edge, register `kDeviceId` with `flask --app app register-device <id>`, with `DEVICE_API_KEY` set to the same value as `kDeviceApiKey`.
+
+### Secrets setup
+
+Copy `WaterControllerSecrets.example.h` to `WaterControllerSecrets.h`, then set `kDeviceApiKey`, `kWifiSsid`, `kWifiPassword` and `kEdgeBaseUrl`. Git ignores the local copy. Without it the sketch uses the template, whose placeholder key is not a registered key.
+
 ## Toolchain and build
 
 Versions: Arduino CLI **1.6.0**, ESP32 Arduino core **3.3.4**, Modest IoT Nano Framework **1.3.0**, OneWire **2.3.8**, DallasTemperature **4.0.6**, native GCC **15.2.0** and Wokwi CLI **0.29.1**. `libraries.txt` pins the framework, both sensor libraries and the framework's MQTT **2.6.0** dependency. Installing MQTT does not initialize a network connection.
 
 Open this repository root in VS Code and select **Terminal > Run Build Task > build esp32 firmware**. The default shortcut is **Cmd+Shift+B** on macOS or **Ctrl+Shift+B** on Windows/Linux. The task runs `build.sh` with `/bin/bash` on macOS/Linux and `build.ps1` with `powershell.exe` on Windows; PowerShell is not required on macOS. These platform overrides follow the [VS Code task configuration](https://code.visualstudio.com/docs/debugtest/tasks#_operating-system-specific-properties).
 
-Both scripts copy only `sketch.ino` into a temporary `sketch` folder, compile for `esp32:esp32:esp32`, check fresh non-empty `.bin` and `.elf` files, and copy the generated artifacts into this repository's `build/` directory. They resolve the repository from the script location, independently of the terminal's working directory. Git ignores `build/`: pulling the repository downloads the build scripts, so compile locally before starting Wokwi.
+Both scripts copy `sketch.ino` and the `WaterControllerSecrets*.h` headers into a temporary `sketch` folder, compile for `esp32:esp32:esp32`, check fresh non-empty `.bin` and `.elf` files, and copy the generated artifacts into this repository's `build/` directory. They resolve the repository from the script location, independently of the terminal's working directory. Git ignores `build/`: pulling the repository downloads the build scripts, so compile locally before starting Wokwi.
 
 ### macOS and Linux
 
@@ -113,7 +143,7 @@ $ErrorActionPreference = 'Stop'
 
 The paths file points to an isolated temporary Arduino configuration. The installed packages were copied to a shorter temporary path after GCC failed to find an existing `bits/c++config.h` through its expanded Windows search path. No tool was downloaded again and no permanent PATH change was made. If temporary files are removed, prepare an equivalent isolated toolchain before building.
 
-From this repository root, compile a fresh temporary `sketch` directory. Only `sketch.ino` is copied; tests with `main()` are excluded:
+From this repository root, compile a fresh temporary `sketch` directory. `sketch.ino` and the credentials headers are copied; tests with `main()` are excluded:
 
 ```powershell
 $repo = (Get-Location).Path
@@ -121,6 +151,7 @@ $compileRoot = Join-Path ([IO.Path]::GetTempPath()) ('ichu-water-build-' + [Guid
 $sketchDir = Join-Path $compileRoot 'sketch'
 New-Item -ItemType Directory -Path $sketchDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'sketch.ino') -Destination $sketchDir
+Get-ChildItem -LiteralPath $repo -Filter 'WaterControllerSecrets*.h' -File | Copy-Item -Destination $sketchDir
 & $ichuArduino --config-file $ichuArduinoConfig compile `
     --fqbn esp32:esp32:esp32 --warnings all `
     --output-dir (Join-Path $repo 'build') $sketchDir
@@ -217,7 +248,7 @@ The actual device-to-cloud transport, support for actuator events, persistent bu
 
 ## Continuous integration
 
-`.github/workflows/firmware-checks.yml` follows the reference projects' Arduino CLI build approach. It installs Arduino CLI 1.6.0, core 3.3.4 and the versions in `libraries.txt`, runs both native suites against the sketch and real framework dispatch, and builds `sketch.ino` in a temporary `sketch` folder. It does not add PlatformIO or run a backend.
+`.github/workflows/firmware-checks.yml` follows the reference projects' Arduino CLI build approach. It installs Arduino CLI 1.6.0, core 3.3.4 and the versions in `libraries.txt`, runs both native suites against the sketch and real framework dispatch, and builds `sketch.ino` with the credentials template in a temporary `sketch` folder. It does not add PlatformIO or run a backend.
 
 The four Wokwi scenarios run only when the repository secret `WOKWI_CLI_TOKEN` is available. Otherwise the job records that simulation was not executed. The runner uses Wokwi CLI 0.29.1; its Linux static x64 SHA256 was obtained from the [official release metadata](https://api.github.com/repos/wokwi/wokwi-cli/releases/tags/v0.29.1). This differs from the Windows executable's hash. The workflow has been prepared here; it has not been executed on GitHub as part of local verification.
 
